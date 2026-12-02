@@ -1,0 +1,129 @@
+name: Mali PR 612 A/B APK
+
+on:
+  push:
+    branches: [pr612-mali-ab]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set experimental APK version and check signing configuration
+        env:
+          EXPECTED_CERT: ${{ vars.BOTW_MALI_SIGNING_SHA256 }}
+        run: |
+          if [[ ! "$EXPECTED_CERT" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::Set the BOTW_MALI_SIGNING_SHA256 repository variable. See docs/mali/apk-signing.md."
+            exit 1
+          fi
+          echo "BOTW_MALI_VERSION_CODE=$((10000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+      - name: Test Mali submission policy
+        run: |
+          python3 tools/test_mali_tile_split.py
+          python3 tools/test_mali_transient_trim.py
+      - name: Install Android build tools
+        run: |
+          sdk="${ANDROID_HOME:-$RUNNER_TEMP/android-sdk}"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$sdkmanager" ]; then
+            archive="$RUNNER_TEMP/android-command-line-tools.zip"
+            curl --fail --silent --show-error --location --retry 3 \
+              https://dl.google.com/android/repository/commandlinetools-linux-16111833_latest.zip -o "$archive"
+            echo "e025545c62a8e64c7559119566a569fb1dec5f60  $archive" | sha1sum --check
+            unzip -q "$archive" -d "$RUNNER_TEMP/android-command-line-tools"
+            mkdir -p "$sdk/cmdline-tools"
+            mv "$RUNNER_TEMP/android-command-line-tools/cmdline-tools" "$sdk/cmdline-tools/latest"
+            rm "$archive"
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || test "${PIPESTATUS[1]}" -eq 0
+          "$sdkmanager" --sdk_root="$sdk" --install 'platforms;android-36' 'build-tools;36.0.0' 'ndk;30.0.16248370' 'cmake;3.30.4'
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LINUX=$sdk/ndk/30.0.16248370" >> "$GITHUB_ENV"
+          echo "$sdk/cmake/3.30.4/bin" >> "$GITHUB_PATH"
+      - name: Cache Android native dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: android/deps/out
+          key: android-arm64-ndk30-${{ runner.os }}-${{ hashFiles('android/deps/*.sh', 'android/deps/*.patch', 'android/gen/**') }}
+      - name: Build Android native dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          bash android/deps/build_deps.sh
+          bash android/deps/build_ffmpeg.sh
+          bash android/deps/build_gen_deps.sh
+      - name: Validate BCn transcode shaders and upload batches
+        run: |
+          shader_tools="$ANDROID_NDK_LINUX/shader-tools/linux-x86_64"
+          for shader in third_party/bcn_layer_shader_v3/*.spv; do
+            "$shader_tools/spirv-val" --target-env vulkan1.1 "$shader"
+          done
+          python3 tools/test_bc_astc_v3.py
+      - name: Build experimental APK
+        working-directory: android/botwrecompandroid
+        run: |
+          bash gradlew --no-daemon assembleDebug -PbotwMaliExperimental=true "-PbotwMaliVersionCode=$BOTW_MALI_VERSION_CODE"
+      - name: Sign with the permanent Mali APK key
+        env:
+          APK_KEYSTORE_B64: ${{ secrets.BOTW_MALI_KEYSTORE_B64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.BOTW_MALI_KEYSTORE_PASSWORD }}
+        run: |
+          if [[ -z "$APK_KEYSTORE_B64" || -z "$APK_KEYSTORE_PASSWORD" ]]; then
+            echo "::error::Configure the Mali APK signing secrets. See docs/mali/apk-signing.md."
+            exit 1
+          fi
+          keystore="$(mktemp "$RUNNER_TEMP/botw-mali.XXXXXXXX")"
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$APK_KEYSTORE_B64" | base64 --decode > "$keystore"
+          unset APK_KEYSTORE_B64
+          mkdir -p mali-apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" sign \
+            --ks "$keystore" --ks-type PKCS12 --ks-key-alias botw-mali \
+            --ks-pass env:APK_KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out mali-apk/BOTWRecomp-Mali-PR612-AB.apk \
+            android/botwrecompandroid/app/build/outputs/apk/debug/app-debug.apk
+      - name: Verify APK and record build identity
+        env:
+          EXPECTED_CERT: ${{ vars.BOTW_MALI_SIGNING_SHA256 }}
+        run: |
+          dest=mali-apk
+          apk="$dest/BOTWRecomp-Mali-PR612-AB.apk"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/mali-apk-signer.txt"
+          cert="$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest: / {print tolower($2)}' "$RUNNER_TEMP/mali-apk-signer.txt")"
+          if [[ "$cert" != "${EXPECTED_CERT,,}" ]]; then
+            echo "::error::The APK signer does not match the pinned Mali certificate."
+            exit 1
+          fi
+          printf '%s\n' "$cert" > "$dest/SIGNING-CERT-SHA256"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/mali-apk-badging.txt"
+          grep -F "package: name='com.botwrecomp.android.mali' versionCode='$BOTW_MALI_VERSION_CODE'" "$RUNNER_TEMP/mali-apk-badging.txt"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/mali-apk-files.txt"
+          for entry in lib/arm64-v8a/libmain.so lib/arm64-v8a/libzig.so lib/arm64-v8a/libpymain.so lib/arm64-v8a/libunicorn.so assets/gen.id; do
+            grep -Fx "$entry" "$RUNNER_TEMP/mali-apk-files.txt"
+          done
+          cd "$dest"
+          sha256sum BOTWRecomp-Mali-PR612-AB.apk > SHA256SUMS
+          git rev-parse HEAD > COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BOTWRecomp-Mali-PR612-AB
+          path: mali-apk/
+          if-no-files-found: error
+          retention-days: 14

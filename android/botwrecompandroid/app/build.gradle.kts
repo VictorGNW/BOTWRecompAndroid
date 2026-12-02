@@ -12,17 +12,19 @@ val gen = layout.buildDirectory.dir("generated/botwrecompandroid")
 // keyPassword); without it, release builds are signed with the debug key
 val releaseKey: File = File(System.getProperty("user.home"), ".botwrecompandroid/keystore.properties")
 
+val maliAbBuild = providers.gradleProperty("botwMaliExperimental").orNull == "true"
+
 android {
     namespace = "com.botwrecompandroid"
     compileSdk = 36
     ndkVersion = "30.0.16248370"
 
     defaultConfig {
-        applicationId = "com.botwrecomp.android"
+        applicationId = if (maliAbBuild) "com.botwrecomp.android.mali" else "com.botwrecomp.android"
         minSdk = 30
         targetSdk = 36
-        versionCode = 58
-        versionName = "0.6.0-beta"
+        versionCode = if (maliAbBuild) providers.gradleProperty("botwMaliVersionCode").get().toInt() else 58
+        versionName = if (maliAbBuild) "0.6.0-beta-mali-pr612-ab" else "0.6.0-beta"
         ndk {
             abiFilters += "arm64-v8a"
         }
