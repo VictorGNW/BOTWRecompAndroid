@@ -138,6 +138,7 @@ int SDL_GetNumLogicalCPUCores(void) { return 4; }
 bool SDL_GetWindowSizeInPixels(SDL_Window *w, int *pw, int *ph) { (void)w; if (pw) *pw = 1280; if (ph) *ph = 720; return true; }
 const char *paths_cache_dir(void) { return "/tmp"; }
 const char *rt_data_root(void) { return "/tmp"; }
+int rt_game_version(void) { return 190; }
 bool framepace_on_title(void) { return false; }
 void widescreen_minimap_seen(void) {}
 void widescreen_talk_seen(void) {}
@@ -506,6 +507,78 @@ static void reset_pass(NvnTexture *c0, NvnTexture *c1, uint32_t chmask, const Cm
 }
 static int failures;
 static void check(const char *name, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", name); failures += !ok; }
+
+#ifdef __ANDROID__
+static NvnTexture *post_test_input;
+static uint16_t post_test_sample;
+
+static VKAPI_ATTR VkResult VKAPI_CALL post_test_pipeline(VkDevice dev, VkPipelineCache cache, uint32_t count,
+    const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *allocator, VkPipeline *out) {
+    (void)dev; (void)cache; (void)count; (void)infos; (void)allocator;
+    *out = (VkPipeline)(uintptr_t)1;
+    return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL post_test_draw(VkCommandBuffer cb, uint32_t vertices, uint32_t instances,
+    uint32_t first_vertex, uint32_t first_instance) {
+    (void)cb; (void)vertices; (void)instances; (void)first_vertex; (void)first_instance;
+    sim_sample(post_test_input, 0, 0, &post_test_sample);
+}
+
+static void test_post_pass_barriers(void) {
+    const uint32_t arm = 0x13B5, qualcomm = 0x5143;
+    const struct { const char *env; uint32_t vendor; bool narrow; const char *name; } cases[] = {
+        {NULL, arm, false, "Mali post pass defaults to the full barrier"},
+        {"0", arm, false, "Mali post pass honors an explicit disable"},
+        {"1x", arm, false, "Mali post pass ignores an invalid opt-in"},
+        {"1", qualcomm, false, "other drivers retain the full post-pass barrier"},
+        {"1", arm, true, "Mali post barrier covers transfer-to-sample and sample-to-color dependencies"},
+    };
+    NvnTexture input = make_tex(0x2a, 64, 64, 0, 0x1111);
+    NvnTexture output = make_tex(0x2a, 64, 64, 0, 0x2222);
+    TexBackend *src = vk_tex(&input, false), *dst = vk_tex(&output, false);
+    renderer_flush();
+    vkCreateGraphicsPipelines = post_test_pipeline;
+    vkCmdDraw = post_test_draw;
+    post_test_input = &input;
+    VkImageView src_view = post_view(src);
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        g_vk.props.vendorID = cases[i].vendor;
+        if (cases[i].env) setenv("LARECOMP_MALI_POST_BARRIER", cases[i].env, 1);
+        else unsetenv("LARECOMP_MALI_POST_BARRIER");
+        vk_exec_init();
+        VkCommandBuffer cb = vk_cmd();
+        vk_full_barrier(cb);
+        uint16_t px[4] = {(uint16_t)(0x3333 + i)};
+        VkSpan stage = vk_transient_copy(px, sizeof px, 16);
+        VkBufferImageCopy region = {.bufferOffset = stage.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                    .imageExtent = {1, 1, 1}};
+        vkCmdCopyBufferToImage(cb, stage.buf, src->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        sim_sample(&output, 0, 0, NULL);  // A previous reader of the post target must finish before the clear.
+        int hazards_before = mock_hazards;
+        MockCb *mock = find_cb(cb);
+        int barrier = mock->nops;
+        const float pc[8] = {0};
+        post_test_sample = 0;
+        post_pass(cb, "smaa_edge.frag", &src_view, 1, dst, pc, true);
+        const MockOp *op = &mock->ops[barrier];
+        VkPipelineStageFlags2 stages = cases[i].narrow ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        VkAccessFlags2 accesses = cases[i].narrow ? VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        bool scopes = mock->nops > barrier && op->op == MOP_BAR && op->has_mem &&
+                      op->mss == VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT && op->msa == VK_ACCESS_2_MEMORY_WRITE_BIT &&
+                      op->mds == stages && op->mda == accesses;
+        renderer_flush();
+        check(cases[i].name, scopes && post_test_sample == px[0] && hazards_before == mock_hazards);
+    }
+    unsetenv("LARECOMP_MALI_POST_BARRIER");
+    vkCreateGraphicsPipelines = n_gp;
+    vkCmdDraw = n_draw;
+    backend_texture_destroyed(&input);
+    backend_texture_destroyed(&output);
+}
+#endif
 
 typedef struct {
     uint8_t buf[64];
@@ -1214,6 +1287,9 @@ int main(void) {
     check("cbwin integration: base reuse, in/out updates, b2b/seqlock, retire, mt stress, #453, short-circuit, non-Mali off, zero non-cbwin churn, and reset", ok_cb_all);
     }
 
+#ifdef __ANDROID__
+    test_post_pass_barriers();
+#endif
     check("Vulkan mock synchronization validator recorded 0 hazards", !mock_hazards);
     printf("test_rt_load_upload: %s (%d failure(s))\n", failures ? "FAILED" : "all passed", failures);
     return failures != 0;

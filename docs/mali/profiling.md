@@ -25,3 +25,11 @@ O executor registra uma limpeza como escrita no alvo atingido. Assim, o primeiro
 No teste de regressão com Vulkan simulado, tanto o clear completo na abertura quanto o clear parcial por scissor falhavam antes da correção. Com a política de cópia, ambos passaram a tirar um snapshot antes da leitura. O controle com área vazia continuou sem cópia. O impacto no tempo de GPU e a saída visual no Mali dependem de medição em hardware.
 
 Uma mudança de área também pode limpar implicitamente um alvo escalável por `loadOp`. Após a abertura do passe, o executor usa as operações de carga dos attachments efetivamente vinculados para registrar essas escritas e invalidar snapshots anteriores. Um teste com um snapshot já em cache falhava antes da mudança e voltou a copiar o alvo antes da amostragem posterior. A suíte de Vulkan simulado terminou sem hazards. A saída visual e o custo no driver Mali ainda precisam de validação em hardware.
+
+## Barreira de entrada do pós-processamento
+
+`LARECOMP_MALI_POST_BARRIER=1` ativa o experimento no driver proprietário da ARM Mali. O valor padrão é `0`. Cada passe fullscreen de SMAA, FXAA, FSR 1 ou SGSR 1 usa um triângulo gerado por `gl_VertexIndex`, texturas amostradas no fragment shader e um alvo de cor. A barreira de entrada mantém todos os estágios na origem para cobrir produtores de compute, uploads e leituras anteriores do alvo. O destino cobre amostragem no fragment shader e acesso ao alvo de cor. A dependência cobre a imagem inteira porque filtros podem ler pixels vizinhos.
+
+A inicialização das imagens, a publicação da saída dos efeitos e a abertura dos passes NVN continuam com suas dependências existentes. A preparação dos attachments NVN pode gravar cópias e precisa cobrir também os estágios de transferência. As máscaras da barreira experimental usam bits disponíveis no fallback Vulkan sem synchronization2.
+
+Para comparar, alterne `0` e `1` com o mesmo efeito, resolução e cena. Com `LARECOMP_VK_PROF=1`, a linha `[mali-post]` conta as barreiras restritas realmente emitidas. Use o perfil de GPU para comparar tempo por efeito e por quadro, com validação de imagem e estabilidade. O teste `test_rt_load_upload` verifica as máscaras emitidas, a publicação de um upload antes da amostragem, a reutilização de um alvo previamente lido e o fallback para outros drivers. O teste simulado não mede ganho de GPU.

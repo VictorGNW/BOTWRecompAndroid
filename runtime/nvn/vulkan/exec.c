@@ -161,6 +161,8 @@ bool vk_async_on(void);
 bool vk_driver_is_qualcomm(void);
 static long pass_split_us;
 static bool mali_tile_split, mali_tile_stats;
+static bool mali_post_barriers;
+static _Atomic uint32_t mali_post_barrier_count;
 static bool mali_transient_trim, mali_skip_far_shadow;
 static uint64_t mali_far_shadow_draws;
 static bool mali_mrt_pass, mali_pass_feedback;
@@ -1949,6 +1951,12 @@ const char *renderer_stats(void) {
         LOG("\n");
     }
 #ifdef __ANDROID__
+    uint32_t post_barriers = prof && mali_post_barriers ?
+        atomic_exchange_explicit(&mali_post_barrier_count, 0, memory_order_relaxed) : 0;
+    if (post_barriers) {
+        LOG("[mali-post] frame=%llu fragment_color_barriers=%u\n",
+            (unsigned long long)vk_frame_counter(), post_barriers);
+    }
     if (mali_far_shadow_draws) {
         LOG("[mali-shadow] frame=%llu far_cascade_draws_skipped=%llu\n",
             (unsigned long long)vk_frame_counter(), (unsigned long long)mali_far_shadow_draws);
@@ -2158,6 +2166,9 @@ void vk_exec_init(void) {
     qcom_no_switch();
     cbwin_wanted();
     gmem_miss_log_on();
+    bool post = false;
+    mali_post_barriers = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_POST_BARRIER"), &post) && post && vk_driver_is_mali();
+    if (mali_post_barriers) LOG("[mali-post] narrow post-pass barriers enabled\n");
 #endif
     if (prof) {
         prof_up_ns = 0;
@@ -9721,13 +9732,34 @@ static VkImageView smaa_lut(int i) {
     return post_view(d);
 }
 
+static void post_pass_barrier(VkCommandBuffer cb) {
+#ifdef __ANDROID__
+    if (mali_post_barriers) {
+        // post.vert generates vertices without reading memory. The pass only samples in the fragment shader
+        // and accesses its color attachment. Prior compute/copies/draws can still read or write these images,
+        // so keep the full source scope. Sampling can cross pixels; this is not a by-region dependency.
+        VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                               .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                               .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                                                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT};
+        VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+        vkCmdPipelineBarrier2(cb, &di);
+        if (prof) atomic_fetch_add_explicit(&mali_post_barrier_count, 1, memory_order_relaxed);
+        return;
+    }
+#endif
+    vk_full_barrier(cb);
+}
+
 // One post pass (outside the window image's rendering): srcs (bindings 0..n-1) -> dst, fragment shader `fs`.
 // clear: start from zero (SMAA's edge pass only writes edge pixels; its weights / output read them).
 static void post_pass(VkCommandBuffer cb, const char *fs, const VkImageView *srcs, int n, TexBackend *dst, const float pc[8],
                       bool clear) {
     VkPipeline pipe = post_pipeline(fs, dst->format);  // (before the rendering begins: created inside it, the NVIDIA driver crashed)
     if (!pipe) return;
-    vk_full_barrier(cb);
+    post_pass_barrier(cb);
     VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = post_view(dst),
                                     .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
                                     .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
