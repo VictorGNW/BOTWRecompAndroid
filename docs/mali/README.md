@@ -17,3 +17,9 @@ Dispositivo-alvo: Motorola Edge 60, Dimensity 7300, Mali-G615 MC2. Registrar ver
 - [RAM de texturas, buffers transitórios e sombras distantes](memory-shadow.md)
 
 - [Assinatura dos APKs e atualização da edição Mali](apk-signing.md)
+
+## Rodada de correção e estabilidade
+
+O fork incorporou três mudanças do original nesta rodada. O caminho proprietário Mali exige o vendor ARM, para distinguir o Huawei Maleoon, que também informa o identificador de driver ARM. O Android espaça novas tentativas de criar uma sessão ADPF e para após três falhas. A tradução de listas de comandos reutiliza buffers de cópia e as chamadas nativas ao runtime reduzem acessos a TLS. [Identificação do driver](https://github.com/mamcjr/BOTWRecompAndroid/commit/2621e48) · [ADPF](https://github.com/mamcjr/BOTWRecompAndroid/commit/de432ff) · [CPU](https://github.com/mamcjr/BOTWRecompAndroid/commit/aac533d)
+
+As verificações usaram compilação de objetos Android ARM64 nos modos regular e experimental, testes de lógica no host e Vulkan simulado. A correção do clear implícito passou em regressões distintas para cópia de feedback e leitura in-place. Não há nesta rodada medições de FPS, RAM ou estabilidade em aparelho. O caminho do original que transcodifica BC3 e BC5_UNORM pela CPU fica para integração separada: ele altera a escolha de formato, as cópias e as views também tocadas pelo ASTC v3 do fork.
