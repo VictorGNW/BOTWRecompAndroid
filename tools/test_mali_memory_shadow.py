@@ -166,7 +166,7 @@ def main():
                             str(source), "-o", str(program)], check=True)
             env = os.environ.copy()
             env.pop("LARECOMP_MALI_LOW_SCALE_MIPS", None)
-            subprocess.run([str(program), "1", str(int(experimental))], check=True, env=env)
+            subprocess.run([str(program), "1", "0"], check=True, env=env)
             for override, mali, expected in (("0", "1", "0"), ("1", "1", "1"), ("1", "0", "0")):
                 env["LARECOMP_MALI_LOW_SCALE_MIPS"] = override
                 subprocess.run([str(program), mali, expected], check=True, env=env)

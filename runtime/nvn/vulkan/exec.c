@@ -2141,7 +2141,7 @@ void vk_exec_init(void) {
     if (gcopy_mode) LOG("[vk] no heap import: shader global memory through CPU copies\n");
     const char *trim_env = getenv("LARECOMP_MALI_TRANSIENT_TRIM");
     const char *shadow_env = getenv("LARECOMP_MALI_SKIP_FAR_SHADOW");
-    bool trim = experiment, skip_far = experiment;
+    bool trim = experiment, skip_far = false;
     bool trim_override = vk_compat_parse_env_bool(trim_env, &trim);
     bool shadow_override = vk_compat_parse_env_bool(shadow_env, &skip_far);
     if (vk_driver_is_mali() && (experiment || trim_override || shadow_override)) {

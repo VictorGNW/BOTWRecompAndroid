@@ -590,11 +590,7 @@ static bool mali_low_scale_mips(uint32_t target, uint32_t format, int resolution
         return false;  // 2D BC1/2/3/7 only. Keep BC4/5 data and BC6H HDR at full resolution.
     static int enabled = -1;
     if (enabled < 0) {
-#ifdef BOTW_MALI_EXPERIMENTAL
-        bool opted_in = true;
-#else
         bool opted_in = false;
-#endif
         vk_compat_parse_env_bool(getenv("LARECOMP_MALI_LOW_SCALE_MIPS"), &opted_in);
         enabled = opted_in && vk_driver_is_mali();
     }

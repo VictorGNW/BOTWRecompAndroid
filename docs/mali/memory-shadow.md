@@ -12,6 +12,8 @@ O limite anterior de 300 quadros só conferia a ociosidade quando a alocação e
 
 O corte de mip vale para novas alocações. Ajuste a escala e reabra o processo antes de medir. A textura volta a ter o mip completo quando usada em cópias ou como destino de renderização. Uma escolha explícita em `LARECOMP_HALF_TEXTURES` prevalece e o modo geral de pouca RAM mantém sua política existente. Os bytes originais do jogo continuam disponíveis para os caminhos que precisam da textura completa.
 
+Após a revisão de qualidade visual, o corte de mip e o corte da terceira cascata exigem ativação explícita, inclusive no APK experimental. A política de liberação de buffers continua independente.
+
 A otimização da terceira cascata parte de uma [identificação já documentada no projeto](../OTIMIZACOES-ADRENO750-2026-11.md). Ela preserva as dimensões físicas e a quantidade de camadas do alvo, de modo que as coordenadas e os descritores usados pelo shader continuam válidos. As outras versões do jogo mantêm as três cascatas.
 
 ## APK experimental
@@ -25,8 +27,8 @@ Mantenha o mesmo save, câmera e configurações com **Sombras ligadas**. Use o 
 | Controle | Ligado | Desligado | Procure no log |
 | --- | --- | --- | --- |
 | `LARECOMP_MALI_TRANSIENT_TRIM` | `1`, padrão no experimental para Mali | `0`, política anterior | `[mali-ring] retired … MiB` e tamanho do `ring` |
-| `LARECOMP_MALI_LOW_SCALE_MIPS` | `1`, padrão no experimental para Mali em 25% e 50% | `0`, política anterior de mipmaps | `[mali-mips]` e bytes das texturas nas linhas de memória |
-| `LARECOMP_MALI_SKIP_FAR_SHADOW` | `1`, padrão no experimental para Mali com jogo 1.8.2 | `0`, cascata distante ativa | `[mali-shadow] far_cascade_draws_skipped` |
+| `LARECOMP_MALI_LOW_SCALE_MIPS` | `1`, para Mali em 25% e 50% | `0`, padrão nas builds revisadas | `[mali-mips]` e bytes das texturas nas linhas de memória |
+| `LARECOMP_MALI_SKIP_FAR_SHADOW` | `1`, para Mali com jogo 1.8.2 | `0`, cascata distante ativa por padrão nas builds revisadas | `[mali-shadow] far_cascade_draws_skipped` |
 
 O APK usa o pacote `com.botwrecomp.android.mali`. Para repetir os 720p e 50% relatados, mantenha saída em 720p e escala interna fixa de 50% nas duas execuções. Meça PSS e tempo de GPU antes do teleporte e após 30–60 s no mesmo ponto. Para medir o efeito das sombras, compare um trecho com cache quente e visibilidade de objetos distantes. Guarde a memória das texturas, a do anel e o PSS em colunas separadas.
 
