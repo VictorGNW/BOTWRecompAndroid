@@ -671,6 +671,38 @@ int main(void) {
         renderer_flush();
     }
 
+    // Cache a snapshot, then make a level change trigger an implicit loadOp clear.
+    reset_pass(&tr, NULL, 0xF, NULL);
+    st.tpool = &dpool;
+    st.tex[1][0] = 0x100001ull;
+    resolve_feedback(&pr, 1);
+    uint64_t before_implicit_clear = stat_feedback_copies;
+    TexBackend *fresh_target = tr.backend;
+    fresh_target->scalable = true;
+    fresh_target->level_gen = UINT32_MAX;
+    begin_pass();
+    resolve_feedback(&pr, 0);
+    check("implicit loadOp clear refreshes an existing feedback snapshot before read-only sampling",
+          last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && !in_pass && nfeedback == 1 &&
+          stat_feedback_copies == before_implicit_clear + 1);
+    renderer_flush();
+
+    int saved_inplace_copy = g_inplace_copy;
+    g_inplace_copy = 0;
+    reset_pass(&tr, NULL, 0xF, NULL);
+    st.tpool = &dpool;
+    st.tex[1][0] = 0x100001ull;
+    resolve_feedback(&pr, 1);
+    uint64_t before_inplace_clear = stat_inplace_breaks;
+    fresh_target->level_gen = UINT32_MAX;
+    begin_pass();
+    resolve_feedback(&pr, 0);
+    check("implicit loadOp clear invalidates an existing in-place feedback read",
+          last_lop[0] == VK_ATTACHMENT_LOAD_OP_CLEAR && st.rt_dirty && ninplace == 1 &&
+          stat_inplace_breaks == before_inplace_clear + 1);
+    g_inplace_copy = saved_inplace_copy;
+    renderer_flush();
+
     backend_texture_destroyed(&tr); tr = make_tex(0x2a, 64, 64, 0x40, 0x1111); vk_tex(&tr, false); renderer_flush();
     mock_turnip = true; g_inplace_copy = -1; stat_inplace_breaks = 0; write_texel(&tr, 10, 40, 0x4444);
     reset_pass(&tr, NULL, 0xF, NULL); st.tpool = &dpool; st.tex[1][0] = 0x100001ull;

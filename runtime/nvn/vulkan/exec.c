@@ -2812,7 +2812,6 @@ static void begin_pass(void) {
     // at each clear). From TOTKRecompAndroid (GPU 18.4 -> 18.1 ms there). LARECOMP_NO_CLEAR_LOAD=1: off;
     // LARECOMP_AB=<n>:clrload, side 0: as before.
     nlclear = 0;
-    uint32_t cleared_at_load = 0;
     {
         static int off = -1;
         if (off < 0) off = getenv("LARECOMP_NO_CLEAR_LOAD") != NULL;
@@ -2846,8 +2845,6 @@ static void begin_pass(void) {
                 lclear[nlclear].rec = q, lclear[nlclear].aspects = asp, nlclear++;
                 q = (const CmdRec *)((const uint8_t *)q + q->size);
             }
-            // The clear scanner distinguishes depth and stencil; feedback tracks their shared image.
-            cleared_at_load = (done & 0xffu) | ((done >> 8) ? 1u << 8 : 0);
         }
     }
     if (unowned_wb) {
@@ -2920,7 +2917,17 @@ static void begin_pass(void) {
     }
     ss_forget();  // (whatever ran between the passes may have set its own state)
     in_pass = true;
-    pass_written = cleared_at_load;
+    // Include implicit clears of fresh render targets. A snapshot from before the clear is stale.
+    pass_written = 0;
+    for (uint32_t i = 0; i < pass_ncolor; i++) {
+        if (!ca[i].imageView || ca[i].loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR) continue;
+        pass_written |= 1u << i;
+        snapshots_invalidate_for(st.rt.color[i], "load-clear");
+    }
+    if ((has_d && da.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) || (has_s && sa.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)) {
+        pass_written |= 1u << 8;  // depth and stencil share one feedback image
+        snapshots_invalidate_for(st.rt.depth, "load-clear");
+    }
     vp_sx = pass_sx; vp_sy = pass_sy; vp_ox = 0; vp_oy = 0;
     stat_passes++;
 }
