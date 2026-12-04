@@ -110,12 +110,9 @@ static bool needs_transcode(void) {
 }
 
 void vk_bc_astc_v3_init(void) {
-    bool on = false;
-#ifdef BOTW_MALI_EXPERIMENTAL
-    on = true;
-#endif
-    vk_compat_parse_env_bool(getenv("LARECOMP_BCN_ASTC_V3"), &on);
-    if (!on || !needs_transcode()) return;
+    bool opted_in = false;
+    if (!vk_compat_parse_env_bool(getenv("LARECOMP_BCN_ASTC_V3"), &opted_in) || !opted_in || !needs_transcode())
+        return;
     if (!g_vk.bc_astc_v3_features || g_vk.props.limits.maxStorageBufferRange < batch_bytes[RGBA]) {
         LOG("[bcn-astc-v3] CPU fallback: need ASTC LDR, Vulkan 1.2, shaderFloat16, shaderInt8 and a 256 KiB storage range\n");
         return;

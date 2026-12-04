@@ -1,4 +1,6 @@
-# BCn → ASTC 4×4 no APK experimental
+# Texturas BCn na edição Mali
+
+O caminho padrão mantém BCn nativo quando disponível. Para formatos sem suporte, a CPU converte BC1 para ASTC 4×4 quando elegível e decodifica os demais para o formato de fallback adequado. A tabela abaixo descreve as alternativas com o ASTC v3 experimental ativo.
 
 O APK anterior, commit `18c20b6`, já convertia BC1 para ASTC 4×4 na CPU. O novo caminho reutiliza os shaders de decodificação e o encoder ASTC de [leegao/bcn_layer shader-v3](https://github.com/leegao/bcn_layer/tree/88b682777d6a9cae1f8787edd3cc1a1ebd98527b) no upload do próprio backend NVN → Vulkan. O código do layer muda formatos e operações globalmente. Aqui o backend conhece os usos das texturas e escolhe quais imagens amostradas recebem a conversão.
 
@@ -17,7 +19,7 @@ O upload mantém os bytes BC originais restauráveis. Operações de render, có
 
 O GitHub Actions publicou o APK `0.5.3-beta-mali-astcv3` do commit `243a091`, com assinatura verificada. [Baixar artefato do Actions](https://github.com/VictorGNW/BOTWRecompAndroid/actions/runs/46234800371/artifacts/15299019791).
 
-O modo ASTC v3 vem ativo no APK experimental quando a GPU é elegível. Para comparar com o caminho anterior, inicie duas sessões com o mesmo APK, mude apenas `LARECOMP_BCN_ASTC_V3=0` ou `=1` e mantenha as outras opções iguais.
+Nas builds com a política revisada, ASTC v3 na GPU exige `LARECOMP_BCN_ASTC_V3=1` explícito, inclusive no APK experimental. O artefato antigo citado acima foi gerado com o padrão anterior. Para comparar, inicie duas sessões com o mesmo APK, alterne `LARECOMP_BCN_ASTC_V3=0` e `=1` e mantenha as outras opções iguais.
 
 ```sh
 pkg=com.botwrecomp.android.mali
