@@ -43,3 +43,11 @@ adb shell dumpsys meminfo "$pkg"
 Troque a variável no comando pelo experimento a medir. Para cada comparação, use `0` na primeira execução e `1` na segunda. Faça a leitura de memória com o save já carregado.
 
 Os testes automatizados verificaram a reutilização por tamanho, a preservação de buffers em voo, a ordem da cópia de volta para CPU, o envelhecimento dos buffers, a seleção de escala e formato para os mips e os critérios de identificação da cascata. Também passaram as regressões de timing dos passes, conversão BCn, escala e upload de render targets com Vulkan simulado. O tempo de GPU, o RSS e a qualidade no Edge 60 ficam para a medição em hardware.
+
+## Reenvio por linhas de texturas lineares
+
+`LARECOMP_MALI_PARTIAL_TEXTURE_UPLOAD=1` ativa o experimento no driver proprietário ARM Mali. A detecção por páginas e hash ainda decide quando reavaliar a imagem. Nas texturas de cor 2D lineares, nativas e controladas pela CPU, o uploader compara os texels de cada linha com os bytes enviados anteriormente e agrupa da primeira à última linha alterada em uma única cópia. Alterações só no padding da linha não geram cópia. O primeiro envio, a perda do snapshot e a recriação da imagem usam a extensão completa.
+
+O cache reaproveita até oito snapshots de até 1 MiB. Texturas comprimidas, escaladas, com múltiplos mips ou camadas, e recursos já controlados pela GPU seguem os caminhos existentes. A cópia mantém a fila gráfica existente, que suporta granularidade de um texel, e ordena escritas repetidas na mesma imagem. [Granularidade da fila no Vulkan](https://docs.vulkan.org/refpages/latest/refpages/source/VkQueueFamilyProperties.html)
+
+No Vulkan simulado, duas linhas alteradas em uma imagem de 60 × 32 texels de 8 bytes produziram uma região contígua de três linhas. São 1.440 bytes de staging nessa primeira cópia, frente a 15.360 bytes no caminho integral. O teste também verifica preservação da imagem inteira, outra atualização na mesma submissão e o fallback. O volume de cópia observado no teste não mede RAM de processo nem frame time no aparelho. Para A/B, alterne `0` e `1` e compare os bytes de staging em `LARECOMP_TEXTURE_TRACE=1`, o tempo de CPU e os hitches.

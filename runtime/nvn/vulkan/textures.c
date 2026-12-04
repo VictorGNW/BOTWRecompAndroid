@@ -869,6 +869,8 @@ static void undiscard(TexBackend *b) {
     b->disc_hash = 0;
 }
 
+static void texture_snapshot_forget(TexBackend *b);
+
 static void destroy_image(TexBackend *b) {
 #ifdef __ANDROID__
     bc_shadow_destroy(b);
@@ -877,6 +879,7 @@ static void destroy_image(TexBackend *b) {
     if (b->image || b->mem) defer((Dead){.img = b->image, .mem = b->mem});  // (never the same allocation twice)
     b->image = VK_NULL_HANDLE;
     b->mem = VK_NULL_HANDLE;
+    texture_snapshot_forget(b);
     undiscard(b);
     b->uploaded = false;
     b->data_hash = 0;
@@ -993,8 +996,6 @@ static TexBackend *tex_backend_for(NvnTexture *t, bool regular_bc) {
 
 static TexBackend *tex_backend(NvnTexture *t) { return tex_backend_for(t, false); }
 
-static void texture_snapshot_forget(TexBackend *b);
-
 void backend_texture_destroyed(NvnTexture *t) {
     TexBackend *b = t->backend;
     if (!b) return;
@@ -1006,7 +1007,6 @@ void backend_texture_destroyed(NvnTexture *t) {
     vk_alias_texture_destroyed(t);
     live_remove(b);
     destroy_image(b);
-    texture_snapshot_forget(b);
     free(b->pending_rgba);
     free(b);
     t->backend = NULL;
@@ -1138,6 +1138,7 @@ static void upload_pending(TexBackend *b) {
     b->pending_rgba = NULL;
     pthread_mutex_unlock(&pending_lock);
     if (!px) return;
+    texture_snapshot_forget(b);
     bool scaled = b->scalable && (w != b->width || h != b->height);
     if (!scaled && w > b->width) w = b->width;
     if (!scaled && h > b->height) h = b->height;
@@ -1164,26 +1165,39 @@ static uint8_t *texture_scratch(size_t size) {
     return upload_scratch;
 }
 
-// Exact comparisons replace repeated hashing for stable dynamic textures without relying on page tracking.
-// At most eight 1 MB snapshots. The hash tag prevents reuse after an upload bypassed this cache.
-typedef struct { TexBackend *owner; uint64_t hash, size; uint8_t *bytes; } TextureSnapshot;
+// At most eight 1 MiB snapshots, shared by dynamic texture checks and the experimental linear uploader.
+// A non-null image tags packed bytes that were actually staged for that image.
+#define TEXTURE_SNAPSHOT_LIMIT (1u << 20)
+typedef struct { TexBackend *owner; VkImage image; uint64_t hash, size; uint8_t *bytes; } TextureSnapshot;
 static TextureSnapshot texture_snapshots[8];
 static void texture_snapshot_forget(TexBackend *b) {
     for (int i = 0; i < 8; i++) if (texture_snapshots[i].owner == b) texture_snapshots[i].owner = NULL;
 }
-static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
+static bool texture_snapshots_enabled(void) {
     static int enabled = -1;
     if (enabled < 0) { const char *e = getenv("LARECOMP_TEX_SNAPSHOTS"); enabled = !e || atoi(e) != 0; }
-    if (!enabled || !size || size > (1u << 20)) return false;
-    TextureSnapshot *e = &texture_snapshots[((uintptr_t)b >> 6) & 7];
-    if (e->owner == b && e->hash == b->data_hash && e->size == size && !memcmp(e->bytes, mem, size)) return true;
+    return enabled;
+}
+static TextureSnapshot *texture_snapshot_slot(TexBackend *b) {
+    return &texture_snapshots[((uintptr_t)b >> 6) & 7];
+}
+static bool texture_snapshot_resize(TextureSnapshot *e, uint64_t size) {
     if (e->size != size) {
-        uint8_t *next = realloc(e->bytes, size ? size : 1);
+        uint8_t *next = realloc(e->bytes, size);
         if (!next) return false;
         e->bytes = next;
+        e->size = size;
     }
+    return true;
+}
+static bool texture_unchanged(TexBackend *b, const uint8_t *mem, uint64_t size) {
+    if (!texture_snapshots_enabled() || !size || size > TEXTURE_SNAPSHOT_LIMIT) return false;
+    TextureSnapshot *e = texture_snapshot_slot(b);
+    if (e->owner == b && e->image) return false;  // packed bytes committed by the upload, not a hash probe
+    if (e->owner == b && e->hash == b->data_hash && e->size == size && !memcmp(e->bytes, mem, size)) return true;
+    if (!texture_snapshot_resize(e, size)) return false;
     memcpy(e->bytes, mem, size);
-    e->owner = b; e->hash = b->data_hash; e->size = size;
+    e->owner = b; e->image = VK_NULL_HANDLE; e->hash = b->data_hash;
     return false;
 }
 
@@ -1228,6 +1242,61 @@ static void tex_emit_image_barrier(VkCommandBuffer cb, const TexBackend *b, VkPi
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(cb, &di);
 }
+
+#ifdef __ANDROID__
+static bool mali_partial_linear_upload(const NvnTexture *t, const TexBackend *b, VkFmt fmt) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        bool on = false;
+        enabled = vk_compat_parse_env_bool(getenv("LARECOMP_MALI_PARTIAL_TEXTURE_UPLOAD"), &on) && on &&
+                  !getenv("LARECOMP_DUMP_TEX") && texture_snapshots_enabled();
+    }
+    const FormatInfo *fi = t->layout.fmt;
+    return enabled && (t->flags & 0x50) && !(t->flags & (9 | 0x200)) && t->target == 1 &&
+           !b->gpu_owned && !b->discarded && !b->scalable && !b->skip && b->tp <= 0 &&
+           t->layout.levels == 1 && t->layout.layers == 1 && b->levels == 1 && b->layers == 1 &&
+           t->layout.depth == 1 && b->depth == 1 && b->samples == 1 &&
+           t->layout.width == b->width && t->layout.height == b->height &&
+           !b->bc_vf && !b->astc_bw && b->aspect == VK_IMAGE_ASPECT_COLOR_BIT &&
+           b->format == fmt.vf && !fmt.expand_rgb && fi->bw == 1 && fi->bh == 1 &&
+           (fi->bpb == 1 || fi->bpb == 2 || fi->bpb == 4 || fi->bpb == 8 || fi->bpb == 16) &&
+           vk_driver_is_mali();
+}
+
+static bool upload_linear_rows(VkCommandBuffer cb, TexBackend *b, const uint8_t *src, uint64_t total,
+                               uint32_t row, uint64_t stride, bool was_uploaded) {
+    const uint64_t size = (uint64_t)row * b->height;
+    if (!size || size > TEXTURE_SNAPSHOT_LIMIT || stride < row ||
+        total < row || (b->height > 1 && stride > (total - row) / (b->height - 1))) return false;
+    TextureSnapshot *e = texture_snapshot_slot(b);
+    uint32_t first = 0, end = b->height;
+    if (was_uploaded && e->owner == b && e->image == b->image && e->size == size) {
+        while (first < end && !memcmp(src + first * stride, e->bytes + (size_t)first * row, row)) first++;
+        while (end > first && !memcmp(src + (end - 1) * stride, e->bytes + (size_t)(end - 1) * row, row)) end--;
+    }
+    uint64_t bytes = (uint64_t)(end - first) * row;
+    if (bytes) {
+        if (!texture_snapshot_resize(e, size)) return false;
+        VkSpan s = vk_transient(bytes, 16);
+        for (uint32_t y = first; y < end; y++)
+            memcpy((uint8_t *)s.ptr + (size_t)(y - first) * row, src + y * stride, row);
+        // The upload buffer can already contain another copy to this image. Order the repeat before writing it.
+        if (was_uploaded)
+            tex_emit_image_barrier(cb, b, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                   VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkBufferImageCopy rg = {.bufferOffset = s.off, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                .imageOffset = {0, (int32_t)first, 0}, .imageExtent = {b->width, end - first, 1}};
+        vk_dl_note_upload((void *)b->image, b->width, end - first, 0);
+        vkCmdCopyBufferToImage(cb, s.buf, b->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+        memcpy(e->bytes + (size_t)first * row, s.ptr, bytes);
+        e->owner = b;
+        e->image = b->image;
+        e->hash = b->data_hash;
+    }
+    texture_trace_record(TEX_TRACE_NATIVE, size, bytes, 0);
+    return true;
+}
+#endif
 
 static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) {
     if (!t->addr || t->target == 10) return false;
@@ -1363,7 +1432,13 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
         }
     }
     bench_add(BP_TEX_BYTES, total);
-    bool in_main = for_rt_load && b->uploaded;
+    bool was_uploaded = b->uploaded;
+    bool in_main = for_rt_load && was_uploaded;
+#ifdef __ANDROID__
+    bool partial_linear = !for_rt_load && mali_partial_linear_upload(t, b, mf);
+    TextureSnapshot *snapshot = texture_snapshot_slot(b);
+    if (!partial_linear && snapshot->owner == b && snapshot->image) snapshot->owner = NULL;
+#endif
     b->data_hash = h;
     b->uploaded = true;
     if (tracked) b->full_wgen = now;
@@ -1436,6 +1511,12 @@ static bool upload_texture_impl(NvnTexture *t, TexBackend *b, bool for_rt_load) 
             }
 #endif
             uint32_t row = l.wb * fi->bpb;
+#ifdef __ANDROID__
+            if (partial_linear) {
+                if (upload_linear_rows(cb, b, mem, total, row, LIN_STRIDE(row), was_uploaded)) continue;
+                if (snapshot->owner == b && snapshot->image) snapshot->owner = NULL;
+            }
+#endif
             uint64_t sz = (uint64_t)row * l.hb * l.d;
             bool expand = mf.expand_rgb && fi->bpb == 3;
             bool depth16_expand = vk_depth16_wide(t->format, b->format);

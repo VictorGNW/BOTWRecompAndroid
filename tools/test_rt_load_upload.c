@@ -509,6 +509,90 @@ static int failures;
 static void check(const char *name, bool ok) { printf("%s %s\n", ok ? "ok  " : "FAIL", name); failures += !ok; }
 
 #ifdef __ANDROID__
+static bool upload_covers_rows(TexBackend *b, uint32_t start, uint32_t rows) {
+    MockCb *cb = find_cb(subs[cur_sub].upload);
+    if (!cb || !subs[cur_sub].upload_begun) return false;
+    for (int i = cb->nops - 1; i >= 0; i--) {
+        const MockOp *op = &cb->ops[i];
+        if (op->op == MOP_B2I && op->img == find_img(b->image))
+            return op->bic.imageOffset.y == (int32_t)start && op->bic.imageExtent.height == rows;
+    }
+    return false;
+}
+
+static void test_linear_upload_rows(bool partial) {
+    uint32_t vendor = g_vk.props.vendorID;
+    g_vk.props.vendorID = 0x13B5;
+    NvnTexture t = make_tex(0x2a, 60, 32, 0x40, 0x1111);
+    t.flags = 0x10;
+    t.stride = 512;
+    const size_t row = t.width * t.layout.fmt->bpb;
+    uint8_t *guest = (uint8_t *)(uintptr_t)t.addr;
+    uint8_t *expected = calloc(t.height, row);
+    assert(expected);
+    for (uint32_t y = 0; y < t.height; y++) {
+        uint16_t value = (uint16_t)(0x1100 + y);
+        memcpy(expected + y * row, &value, sizeof value);
+        guest_write(guest + y * t.stride, expected + y * row, row);
+    }
+    s_frame_counter++;
+    TexBackend *b = vk_tex(&t, false);
+    bool initial = upload_covers_rows(b, 0, t.height);
+    renderer_flush();
+    check("first linear upload covers the whole image", initial);
+
+    const uint16_t replacements[] = {0x1234, 0x5678};
+    guest_write(guest + 7 * t.stride, &replacements[0], sizeof replacements[0]);
+    guest_write(guest + 9 * t.stride, &replacements[1], sizeof replacements[1]);
+    memcpy(expected + 7 * row, &replacements[0], sizeof replacements[0]);
+    memcpy(expected + 9 * row, &replacements[1], sizeof replacements[1]);
+    s_frame_counter++;
+    vk_tex(&t, false);
+    bool extent = partial ? upload_covers_rows(b, 7, 3) : upload_covers_rows(b, 0, t.height);
+    if (partial) {
+        const uint16_t next = 0x3210;
+        guest_write(guest + 30 * t.stride, &next, sizeof next);
+        memcpy(expected + 30 * row, &next, sizeof next);
+        s_frame_counter++;
+        vk_tex(&t, false);
+        extent = extent && upload_covers_rows(b, 30, 1);
+    }
+    renderer_flush();
+    MockImg *image = find_img(b->image);
+    check(partial ? "partial upload coalesces changed rows and preserves the rest" : "disabled partial uploads keep full copies",
+          extent && !memcmp(image->px, expected, row * t.height));
+
+    uint8_t padding = 0x5a;
+    guest_write(guest + 7 * t.stride + row, &padding, sizeof padding);
+    s_frame_counter++;
+    stat_b2i = 0;
+    vk_tex(&t, false);
+    bool padding_upload = stat_b2i != 0;
+    renderer_flush();
+    check("padding-only change leaves texels unchanged", padding_upload != partial &&
+          !memcmp(image->px, expected, row * t.height));
+
+    texture_snapshot_forget(b);
+    guest_write(guest + t.stride, &replacements[0], sizeof replacements[0]);
+    memcpy(expected + row, &replacements[0], sizeof replacements[0]);
+    s_frame_counter++;
+    vk_tex(&t, false);
+    bool evicted = upload_covers_rows(b, 0, t.height);
+    renderer_flush();
+    check("a missing snapshot falls back to a whole upload", evicted && !memcmp(image->px, expected, row * t.height));
+
+    destroy_image(b);
+    create_image(&t, b);
+    s_frame_counter++;
+    vk_tex(&t, false);
+    bool rebuilt = upload_covers_rows(b, 0, t.height);
+    renderer_flush();
+    check("recreated image gets a whole upload", rebuilt && !memcmp(find_img(b->image)->px, expected, row * t.height));
+    free(expected);
+    backend_texture_destroyed(&t);
+    g_vk.props.vendorID = vendor;
+}
+
 static NvnTexture *post_test_input;
 static uint16_t post_test_sample;
 
@@ -1288,6 +1372,9 @@ int main(void) {
     }
 
 #ifdef __ANDROID__
+    bool partial_rows = false;
+    vk_compat_parse_env_bool(getenv("LARECOMP_MALI_PARTIAL_TEXTURE_UPLOAD"), &partial_rows);
+    test_linear_upload_rows(partial_rows);
     test_post_pass_barriers();
 #endif
     check("Vulkan mock synchronization validator recorded 0 hazards", !mock_hazards);
