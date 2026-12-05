@@ -2,7 +2,7 @@ name: Mali experimental APK
 
 on:
   push:
-    branches: [mali-optimization]
+    branches: [mali-optimization, mali-render-stability]
 
 permissions:
   contents: read
@@ -126,3 +126,4 @@ jobs:
           path: mali-apk/
           if-no-files-found: error
           retention-days: 14
+
